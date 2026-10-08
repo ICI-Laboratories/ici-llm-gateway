@@ -4,6 +4,7 @@ name: ailauncher
 # only when replacing that host service; choose its URL in MODEL_BACKEND_URL.
 services:
   gateway:
+    container_name: ici-llm-gateway-1
     build:
       context: ..
       dockerfile: deploy/Dockerfile.gateway
