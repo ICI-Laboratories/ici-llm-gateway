@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
 
 from .admission import AdmissionController, AdmissionQueueFull, AdmissionTimeout
+from .chat_budget import ChatTokenBudget
 from .auxiliary_payloads import (
     EmbeddingPayload, prepare_embeddings, validate_embeddings_response, validate_ocr_messages,
 )
@@ -52,6 +53,10 @@ class Settings:
     max_body_bytes: int = 16 * 1024 * 1024
     max_context_tokens: int = 8192
     auxiliary_routes: tuple[BackendRoute, ...] = ()
+    chat_scheduler: str = "fixed"
+    chat_token_pool: int = 0
+    chat_burst_output_tokens: int | None = None
+    chat_image_token_estimate: int = 4096
 
     def __post_init__(self):
         url = httpx.URL(self.backend_url)
@@ -67,6 +72,12 @@ class Settings:
         if min(self.request_timeout, self.max_output_tokens, self.max_body_bytes,
                self.max_context_tokens) <= 0 or self.max_output_tokens >= self.max_context_tokens:
             raise ValueError("Invalid timeout, body or token budgets")
+        if self.chat_scheduler not in {"fixed", "adaptive"}:
+            raise ValueError("CHAT_SCHEDULER must be fixed or adaptive")
+        if self.chat_image_token_estimate < 1:
+            raise ValueError("CHAT_IMAGE_TOKEN_ESTIMATE must be positive")
+        if self.chat_token_pool < 0:
+            raise ValueError("CHAT_TOKEN_POOL must be nonnegative")
         build_routes(self)
 
     @classmethod
@@ -85,6 +96,11 @@ class Settings:
             max_body_bytes=int(os.getenv("MAX_BODY_BYTES", str(16 * 1024 * 1024))),
             max_context_tokens=int(os.getenv("MAX_CONTEXT_TOKENS", "8192")),
             auxiliary_routes=load_auxiliary_routes(),
+            chat_scheduler=os.getenv("CHAT_SCHEDULER", "fixed"),
+            chat_token_pool=int(os.getenv("CHAT_TOKEN_POOL", "0")),
+            chat_image_token_estimate=int(os.getenv("CHAT_IMAGE_TOKEN_ESTIMATE", "4096")),
+            chat_burst_output_tokens=int(os.environ["CHAT_BURST_OUTPUT_TOKENS"])
+            if os.getenv("CHAT_BURST_OUTPUT_TOKENS") else None,
         )
 
 
@@ -177,6 +193,27 @@ def is_vision(messages: list[dict[str, Any]]) -> bool:
                for item in message["content"])
 
 
+def estimate_prompt_tokens(body: dict, image_tokens: int = 4096) -> int:
+    """Approximate serialized chat input. Encoded image bytes are not text tokens."""
+    messages = []
+    image_count = 0
+    for message in body["messages"]:
+        content = message.get("content")
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                    image_count += 1
+                else:
+                    parts.append(part)
+            message = {**message, "content": parts}
+        messages.append(message)
+    prompt = [messages, body.get("tools"), body.get("tool_choice"),
+              body.get("response_format"), body.get("chat_template_kwargs")]
+    text_bytes = len(json.dumps(prompt, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
+    return (text_bytes + 3) // 4 + 4 * len(messages) + image_tokens * image_count
+
+
 class StreamStats:
     """Observe bounded SSE metadata without altering bytes or logging content."""
     def __init__(self, started: float):
@@ -256,8 +293,17 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         app.state.clients = {}
         async with AsyncExitStack() as stack:
             for name, route in app.state.routes.items():
+                policy = cfg.chat_scheduler if name == "chat" else "fixed"
+                token_budget = None
+                if policy == "adaptive" and cfg.chat_token_pool:
+                    burst = cfg.chat_burst_output_tokens
+                    token_budget = ChatTokenBudget(
+                        cfg.chat_token_pool, cfg.max_output_tokens,
+                        cfg.max_output_tokens if burst is None else burst,
+                    )
                 app.state.admissions[name] = AdmissionController(
                     max_inflight=route.max_inflight, max_queue=route.max_queue,
+                    policy=policy, token_budget=token_budget,
                     per_app_inflight=route.per_app_inflight, queue_timeout=route.queue_timeout,
                 )
                 app.state.clients[name] = await stack.enter_async_context(httpx.AsyncClient(
@@ -335,7 +381,8 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
             validate_ocr_messages(payload.messages, route)
         if payload.max_tokens is not None and payload.max_completion_tokens is not None:
             raise HTTPException(422, "Specify only one output token limit")
-        requested_limit = payload.max_tokens or payload.max_completion_tokens or route.max_output_tokens
+        explicit_limit = payload.max_tokens or payload.max_completion_tokens
+        requested_limit = explicit_limit or route.max_output_tokens
         was_clamped = requested_limit > route.max_output_tokens
         body = payload.model_dump(exclude_none=True)
         body.pop("max_completion_tokens", None)
@@ -345,6 +392,7 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         return await forward_with_disconnect(
             request, body, route, alias, app_id, endpoint="chat/completions",
             stream_requested=payload.stream, workload=workload, was_clamped=was_clamped,
+            requested_output=explicit_limit,
         )
 
     @api.post("/v1/embeddings")
@@ -380,13 +428,19 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
         return response
 
     async def forward(request, body, route, alias, app_id, *, endpoint, stream_requested,
-                      workload, was_clamped: bool = False, embedding_count: int | None = None):
+                      workload, was_clamped: bool = False, embedding_count: int | None = None,
+                      requested_output: int | None = None):
         state = request.app.state
         client = state.clients[route.name]
         request_id = uuid.uuid4().hex
         started = time.monotonic()
         stats = StreamStats(started)
-        admission = state.admissions[route.name].acquire(app_id, workload=workload)
+        controller = state.admissions[route.name]
+        prompt_estimate = 0
+        if controller.policy == "adaptive":
+            prompt_estimate = estimate_prompt_tokens(body, state.settings.chat_image_token_estimate)
+        admission = controller.acquire(app_id, workload=workload, estimated_prompt_tokens=prompt_estimate,
+                                       requested_output_tokens=requested_output)
         try:
             lease = await admission.__aenter__()
         except AdmissionQueueFull:
@@ -407,6 +461,9 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
                 if upstream is not None:
                     await upstream.aclose()
             finally:
+                usage = safe_usage(stats.usage)
+                if 200 <= status < 300 and "completion_tokens" in usage:
+                    controller.observe_output(app_id, usage["completion_tokens"])
                 await admission.__aexit__(None, None, None)
                 logger.info(json.dumps({
                     "request_id": request_id, "app_id": app_id, "model": alias,
@@ -414,16 +471,21 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
                     "queue_wait_ms": round(lease.queued_seconds * 1000, 3),
                     "first_content_ms": stats.first_content_ms,
                     "total_ms": round((time.monotonic() - started) * 1000, 3),
-                    "usage": safe_usage(stats.usage),
+                    "usage": usage,
                 }))
 
         try:
+            if lease.output_tokens is not None:
+                body["max_tokens"] = lease.output_tokens
+                was_clamped = requested_output is not None and requested_output > lease.output_tokens
             upstream_request = client.build_request("POST", route.backend_url + "/" + endpoint, json=body)
             async with asyncio.timeout(route.request_timeout):
                 upstream = await client.send(upstream_request, stream=True)
             status = upstream.status_code
             headers = {"X-Request-ID": request_id, "X-LMLauncher-Selected-Model": alias,
                        "X-LMLauncher-Route": route.name}
+            if controller.policy == "adaptive":
+                headers["X-Output-Token-Limit"] = str(body["max_tokens"])
             if was_clamped:
                 headers["X-Tokens-Clamped"] = "true"
             if "retry-after" in upstream.headers:
@@ -460,7 +522,7 @@ def create_app(settings: Settings | None = None, transport: httpx.AsyncBaseTrans
                                          headers={**headers, "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
             maximum_response = (embedding_count * route.embedding_dimensions * 32 + 65536
                                 if embedding_count is not None else
-                                max(route.max_body_bytes, route.max_output_tokens * 32 + 65536))
+                                max(route.max_body_bytes, body["max_tokens"] * 32 + 65536))
             remaining = max(0.001, route.request_timeout - (time.monotonic() - started - lease.queued_seconds))
             async with asyncio.timeout(remaining):
                 data = await read_upstream_json(upstream, maximum_response)

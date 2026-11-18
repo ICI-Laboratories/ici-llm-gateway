@@ -161,17 +161,90 @@ projector. Streaming is relayed incrementally. The proxy preserves supported
 chat request fields; model-dependent tools and structured outputs need an
 end-to-end check for each application.
 
+## DeepSeek Harness on a workstation
+
+Provision a dedicated client on `cite-server` with
+`sudo python3 deploy/create-app-keys.py --app deepseek-harness` from the repository
+root. The helper writes only this app's client file and preserves existing
+keys. The gateway reads its registry at startup and Docker mounts that registry
+as a single file. Before activating a new key, check authenticated `/metrics`
+for active and queued requests across chat, OCR and embeddings. After the routes
+drain, recreate just the gateway so the mount picks up the new inode:
+
+```bash
+sudo docker compose --env-file /etc/ailauncher/gateway.env \
+  -f deploy/compose.shared.yml up -d --no-deps --force-recreate gateway
+```
+
+On the workstation, keep this SSH tunnel open while using Harness:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18009:127.0.0.1:8009 cite-server
+```
+
+Supply the dedicated key to the local Harness process through
+`CITE_HARNESS_API_KEY`. Configure the OpenAI-compatible Chat Completions model
+with base URL `http://127.0.0.1:18009/v1`, model ID `qwen-local`,
+`apiKeyEnv: CITE_HARNESS_API_KEY`, a 24,576-token Harness window and a
+requested output limit of 4,096. On CITE, llama.cpp shares 32,768 context
+tokens across four slots. Chat admission grants the output budget for each
+request against estimated free capacity and competing applications.
+The pi-ai adapter reserves 4,096 tokens while sizing its request. The coding
+preset starts compacting at an estimated 12,288 tokens, trims large tool
+results under pressure, and reads files in pages of up to 120 lines or 8 KiB.
+
+On a new workstation, install the CLI with
+`npm install -g @deepseek-ai/dsh` using Node.js 24.9 or later. Copy the
+[Web profile for CITE](../deploy/harness/cordis.patch.yml) to
+`~/.dsh/profiles/web/cordis.patch.yml`, creating the directory if needed.
+If the profile already exists, merge the example into it to preserve local
+settings. Start the configured Web UI with `dsh web` or, on the configured
+workstation, the menu entry **DeepSeek Harness (CITE)**.
+
+The optional [Agenda y Drive preset](../deploy/harness/agenda.patch.yml) can be
+appended to that profile as additional YAML list entries. Select **Agenda y
+Drive** when starting a session to use AgentAgenda's owner-only read tools and
+SARA Drive's stdio reader. The example uses the personal SSH launcher on
+`cite-server` and the backend virtual environment in the local AgentAgenda
+checkout. Keep account credentials outside both repositories. The coding preset
+remains the default for repository work.
+
 ## Capacity and context
 
-Default chat admission limits are four active requests for that engine, two per app, and
-32 queued requests. Queue wait is limited to 60 seconds and upstream request
-timeout to 300 seconds. These are initial configuration values; match
-`MAX_INFLIGHT` to measured engine capacity. A full queue returns an overload
-response instead of growing without bound. Clients should use bounded retries
-with backoff and jitter; never loop immediately on overload.
+With the default `CHAT_SCHEDULER=fixed`, chat uses round-robin admission with
+a hard `PER_APP_INFLIGHT` limit. Defaults are four global slots, two per app,
+32 queued requests, 60 seconds to acquire a slot and 300 seconds for the
+upstream request. Set `MAX_INFLIGHT` to the actual number of engine slots.
+A full queue returns HTTP 429 and a queue timeout returns HTTP 503.
 
-`MAX_OUTPUT_TOKENS=2048` is the chat output budget. Higher requests are clamped and
-receive `X-Tokens-Clamped: true`; conflicting output fields are rejected. Review apps requesting
+With `CHAT_SCHEDULER=adaptive`, one application can use all idle chat slots.
+When several apps are waiting, a free slot goes first to the app with fewer
+running requests. Ties favor lower estimated token work (input plus typical
+output). The gateway estimates text input from UTF-8 bytes in messages, tools,
+response schemas and chat-template arguments. It adds `CHAT_IMAGE_TOKEN_ESTIMATE`
+per image; the default of 4,096 matches the CITE engine's image-token ceiling.
+Set this estimate to the vision model's upper bound on other installations.
+The gateway learns typical output per app from successful responses with usage. Requests from one app remain FIFO. After an app is bypassed for
+the greater of twice the slot count or the number of waiting apps, it gets the
+next turn. If its request needs more free token capacity, current streams
+finish before another app can take that capacity. In a multi-place waiting
+queue, a single app can fill all but one place. OCR and embeddings always use
+their own fixed queues and budgets.
+
+When adaptive mode has `CHAT_TOKEN_POOL` above zero, the dispatcher accounts
+for each running prompt estimate plus its granted output limit until it
+finishes or disconnects. Set the pool to the verified engine KV capacity.
+`CHAT_BURST_OUTPUT_TOKENS` can raise the limit on an explicit larger output
+request when an app has capacity to spare. It defaults to the shared
+`MAX_OUTPUT_TOKENS` limit. A zero pool disables token reservation and bursting.
+The adaptive chat response reports the granted limit in `X-Output-Token-Limit`.
+Admin metrics distinguish `reserved_tokens` (estimated input and allowed
+output) from `estimated_active_tokens` (predicted work). The engine owns the
+tokenizer and actual cache allocation. An oversized estimate runs in isolation
+so the engine can evaluate it.
+
+`MAX_OUTPUT_TOKENS=2048` is the shared chat output budget. Clamped requests
+receive `X-Tokens-Clamped: true`. Conflicting output fields are rejected. Review apps requesting
 16,384 or 30,000 output tokens before onboarding them. Long document generation
 may need multiple requests, or a separately measured larger-context service.
 `MAX_CONTEXT_TOKENS=8192` is the configured per-request context budget; the

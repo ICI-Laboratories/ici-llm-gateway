@@ -330,3 +330,43 @@ async def test_cancel_handler_reading_nonstream_response_closes_backend():
             await pending
         assert stream.closed.is_set()
         assert app.state.admission.snapshot()["inflight"] == 0
+
+
+@pytest.mark.asyncio
+async def test_adaptive_gateway_reports_effective_output_and_learns_measured_tokens():
+    observed = []
+    def backend(request):
+        observed.append(json.loads(request.content)["max_tokens"])
+        return httpx.Response(200, json={"choices": [], "usage": {"completion_tokens": 13}})
+
+    async with gateway(backend, chat_scheduler="adaptive", chat_token_pool=1024,
+                       chat_burst_output_tokens=256) as (app, client):
+        for requested, expected in [(None, 128), (300, 256), (200, 200), (1, 1)]:
+            data = dict(BASE)
+            if requested is not None:
+                data["max_completion_tokens"] = requested
+            response = await client.post("/v1/chat/completions", headers=AUTH, json=data)
+            assert response.status_code == 200
+            assert response.headers["x-output-token-limit"] == str(expected)
+            assert ("x-tokens-clamped" in response.headers) == (requested == 300)
+            assert observed[-1] == expected
+        snapshot = app.state.admission.snapshot()
+        assert snapshot["totals"]["measured_outputs"] == 4
+        assert snapshot["reserved_tokens"] == 0
+
+
+def test_estimator_includes_tools_and_text_but_not_image_transport_size():
+    from lmserv.server.shared_api import estimate_prompt_tokens
+    text = {"messages": [{"role": "user", "content": "hello"}]}
+    schema = {**text, "tools": [{"description": "x" * 1024}]}
+    assert estimate_prompt_tokens(schema) > estimate_prompt_tokens(text) + 255
+    def image_payload(size):
+        return {"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "x" * size}}
+        ]}]}
+    assert estimate_prompt_tokens(image_payload(1)) == estimate_prompt_tokens(image_payload(20000))
+    empty = {"messages": [{"role": "user", "content": []}]}
+    assert estimate_prompt_tokens(image_payload(1)) == estimate_prompt_tokens(empty) + 4096
+    assert estimate_prompt_tokens(image_payload(1), 1024) == estimate_prompt_tokens(empty) + 1024
+    with_template = {**text, "chat_template_kwargs": {"documents": ["x" * 4096]}}
+    assert estimate_prompt_tokens(with_template) > estimate_prompt_tokens(text) + 1024

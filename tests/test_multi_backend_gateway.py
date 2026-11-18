@@ -433,3 +433,13 @@ async def test_remote_ocr_image_is_rejected_before_upstream():
     ]}]}
     async with gateway(backend) as (_, client):
         assert (await client.post("/v1/chat/completions", headers=AUTH, json=payload)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_adaptive_chat_does_not_change_auxiliary_admission():
+    async with gateway(chat_scheduler="adaptive", chat_token_pool=4000) as (app, client):
+        assert app.state.admissions["chat"].snapshot()["policy"] == "adaptive"
+        for category in ("ocr", "embeddings"):
+            snapshot = app.state.admissions[category].snapshot()
+            assert snapshot["policy"] == "fixed"
+            assert "reserved_tokens" not in snapshot
