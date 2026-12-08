@@ -1,0 +1,122 @@
+- id: llm-pi-ai
+  config:
+    providers:
+      cite-server:
+        displayName: AIlauncher · cite-server
+        apiKeyEnv: CITE_HARNESS_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:18009/v1
+        compat:
+          supportsStore: false
+        reasoning: 'off'
+        retryPolicy:
+          mode: normal
+          maxRetries: 8
+          backoff:
+            initialDelayMs: 500
+            maxDelayMs: 15000
+            jitterRatio: 0.1
+        models:
+          - id: qwen-local
+            name: Qwen3.8 27B · CITE
+            contextWindow: 24576
+            maxTokens: 4096
+            input: [text, image]
+            reasoningEfforts:
+              'off': null
+              low: low
+              xhigh: xhigh
+            compat:
+              thinkingFormat: chat-template
+              chatTemplateKwargs:
+                enable_thinking: {$var: 'thinking.enabled'}
+                reasoning_effort: {$var: 'thinking.effort', omitWhenOff: true}
+- id: agent-default-model
+  config:
+    provider: cite-server
+    model: qwen-local
+- id: session-title-llm
+  disabled: true
+- id: agent-preset-registry
+  config:
+    default: cite-local
+- insert:
+    - id: preset-cite-local
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: cite-local
+        name: CITE local
+        description: Herramientas de archivos, terminal y búsqueda y lectura web para Qwen en cite-server.
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                You are a coding assistant. Inspect the relevant functions using short line ranges
+                and concise shell output. When asked to implement a change, edit the files, run a
+                focused test, and report what you verified. Answer in the user's language.
+              complete: true
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 4096
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+              readLimit: 120
+              readMaxBytes: 8192
+          - id: cite-web-search
+            name: cordis:group
+            group: true
+            isolate:
+              web: true
+            config:
+              - id: web
+                name: '@deepseek-ai/dsh-web'
+                config:
+                  searchProvider: deepseek-search-api
+                  fetchProvider: deepseek-fetch-api
+              - id: web-deepseek-api
+                name: '@deepseek-ai/dsh-web-deepseek-api'
+                config:
+                  apiKeyEnv: CITE_DEEPSEEK_SEARCH_API_KEY
+                  sendOriginalQuestion: false
+                  count: 5
+              - id: tool-web
+                name: '@deepseek-ai/dsh-tool-web'
+                config:
+                  search: true
+                  fetch: true
+                  searchMaxQueries: 1
+                  searchMaxResults: 5
+                  searchTimeoutMs: 60000
+                  fetchMaxOutputChars: 8000
+                  fetchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  modelPolicies:
+                    - provider: cite-server
+                      model: qwen-local
+                      headroomTokens: 4096
+                      maxTokens: 512
+                      retainTokens: 1024
+                      thresholdRatio: 0.5
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 6000
+                  headChars: 3000
+                  tailChars: 1000
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'

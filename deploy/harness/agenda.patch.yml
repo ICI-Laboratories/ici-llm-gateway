@@ -1,0 +1,58 @@
+# Optional preset for the owner's desktop installation.
+- insert:
+    - id: preset-cite-agenda
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: cite-agenda
+        name: Agenda y Drive
+        description: Consulta tus tareas en AgentAgenda y archivos de SARA Drive.
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: true
+              prefix: >-
+                Responde en el idioma del usuario. Para tareas usa solo query_tasks,
+                recorriendo todas sus páginas si hace falta; cuenta incluso con cero resultados
+                y no consultes eventos para recuentos de tareas. Consulta los eventos solo si
+                el usuario los pide. Para documentos de SARA Drive usa sus herramientas de
+                búsqueda y lectura. Indica el ámbito consultado. Usa páginas cortas y conserva
+                los identificadores de los archivos que cites. Si falta acceso, informa lo que
+                devolvió el servicio. Si piden solo un número, responde únicamente con ese número.
+          - id: mcp-personal-agenda
+            name: '@deepseek-ai/dsh-mcp-client'
+            config:
+              serverName: agentagenda
+              reconnect:
+                initialDelayMs: 1000
+                maxDelayMs: 30000
+                maxAttempts: 30
+              transport: stdio
+              command: /usr/bin/ssh
+              args: ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'cite-server', 'sudo', '-n', '/usr/local/sbin/aa-pedro-mcp']
+          - id: mcp-sara-drive
+            name: '@deepseek-ai/dsh-mcp-client'
+            config:
+              serverName: sara_drive
+              transport: stdio
+              cwd: !!js process.env.HOME + '/Documents/ICI-Laboratories/AgentAgenda/services/backend'
+              command: !!js process.env.HOME + '/Documents/ICI-Laboratories/AgentAgenda/services/backend/.venv/bin/python'
+              args: ['-m', 'app.mcp.sara_drive_stdio']
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  modelPolicies:
+                    - provider: cite-server
+                      model: qwen-local
+                      headroomTokens: 4096
+                      maxTokens: 512
+                      retainTokens: 1024
+                      thresholdRatio: 0.5
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
