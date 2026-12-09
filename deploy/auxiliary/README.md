@@ -1,4 +1,50 @@
-# Auxiliares activos de cite-server
+# Auxiliares de cite-server
+
+## Operación en producción desde el 8 de diciembre de 2026
+
+Las unidades de OCR y embeddings funcionan en CPU. El gateway se ejecuta con
+una imagen precompilada en `/opt/stacks/ailauncher`. Su Compose lee el archivo
+`.env` de ese directorio. El archivo protegido `/etc/ailauncher/gateway.env`
+contiene las rutas aprobadas y una política de chat distinta. Conservar los
+ajustes de chat del despliegue al sincronizar las rutas.
+
+El 8 de diciembre, al recrear el gateway a las 17:08, su configuración efectiva
+coincidió con el Compose que leía solo cuatro variables de concurrencia.
+Los valores predeterminados deshabilitaron las dos rutas y dejaron vacías
+las direcciones de los motores. El gateway respondía a salud y chat. SaraDoc
+recibía HTTP 404 al pedir vectores. A las 23:09 se recuperaron ambas rutas.
+
+### Comprobación tras migrar o recrear el stack
+
+Desde la raíz del repositorio, comprobar primero la configuración. El script
+valida los modelos y límites contra el archivo protegido mediante sudo, sin
+copiar credenciales. Con `--apply` actualiza el archivo del stack de forma
+atómica tras comparar la configuración resuelta de Compose. No reinicia servicios.
+
+```sh
+ssh cite-server 'python3 -' < deploy/auxiliary/sync_routes.py
+ssh cite-server 'python3 - --apply' < deploy/auxiliary/sync_routes.py
+```
+
+Si hay diferencias, guardar antes una copia privada del archivo vigente. Para
+activar el cambio, esperar a que las solicitudes activas y en cola de todas las
+rutas en `/metrics` lleguen a cero. En el servidor ejecutar lo siguiente.
+
+```sh
+cd /opt/stacks/ailauncher
+docker compose -f compose.shared.yml up -d --no-deps --no-build --pull never --wait gateway
+```
+
+Verificar con autenticación que `/ready?model=` devuelva 200 y `ready` para
+`ocr`, `qwen3-embedding` y `qwen-local`. Desde SaraDoc probar una página
+sintética sin texto nativo y vectores de documento y consulta de 1024 dimensiones.
+La ruta `/health` por sí sola permite que una desconexión pase inadvertida.
+Para revertir, restaurar la copia privada y repetir la activación del gateway.
+
+## Referencia histórica de la instalación en GPU
+
+Los siguientes apartados describen la instalación original de septiembre.
+No usar sus pasos de instalación para recrear el stack actual.
 
 Configuración de producción verificada el 24 de septiembre de 2026. Las cuatro
 unidades y los tres scripts de servicio coinciden por SHA-256 con los archivos
